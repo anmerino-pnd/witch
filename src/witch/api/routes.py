@@ -236,6 +236,8 @@ async def proxy_request(url: str):
                 try:
                     async for chunk in upstream.aiter_bytes(chunk_size=65536):
                         yield chunk
+                except (httpx.ReadError, httpx.RemoteProtocolError, httpx.StreamClosed):
+                    pass
                 finally:
                     await upstream.aclose()
 

@@ -60,6 +60,51 @@ class TestURLValidation(unittest.TestCase):
         self.assertIn('URI="/proxy?url=https%3A%2F%2Fcdn.example.com%2Flive%2Finit.mp4"', rewritten)
         self.assertIn('/proxy?url=https%3A%2F%2Fcdn.example.com%2Flive%2Fchunk0.ts', rewritten)
 
+    def test_windows_proactor_reset_cleanup(self):
+        import sys
+        if sys.platform != "win32":
+            return
+        from asyncio import proactor_events
+        import witch.server  # noqa: F401 - ensures patch is installed
+
+        class DummyProtocol:
+            def __init__(self):
+                self.lost_called = False
+            def connection_lost(self, exc):
+                self.lost_called = True
+
+        class DummySocket:
+            def __init__(self):
+                self.closed = False
+            def fileno(self):
+                return 42
+            def shutdown(self, how):
+                raise ConnectionResetError(10054, "Connection reset by peer")
+            def close(self):
+                self.closed = True
+
+        class DummyServer:
+            def __init__(self):
+                self.detached = False
+            def _detach(self, transport):
+                self.detached = True
+
+        dummy_transport = object.__new__(proactor_events._ProactorBasePipeTransport)
+        dummy_transport._called_connection_lost = False
+        dummy_transport._protocol = DummyProtocol()
+        dummy_sock = DummySocket()
+        dummy_srv = DummyServer()
+        dummy_transport._sock = dummy_sock
+        dummy_transport._server = dummy_srv
+
+        dummy_transport._call_connection_lost(None)
+
+        self.assertTrue(dummy_transport._protocol.lost_called)
+        self.assertTrue(dummy_sock.closed)
+        self.assertIsNone(dummy_transport._sock)
+        self.assertTrue(dummy_srv.detached)
+        self.assertTrue(dummy_transport._called_connection_lost)
+
 
 if __name__ == '__main__':
     unittest.main()
