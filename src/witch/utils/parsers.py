@@ -5,9 +5,18 @@ import re
 _URI_ATTR_RE = re.compile(r'URI="([^"]+)"')
 _TWITCH_RESERVED_PATHS = {
     'videos', 'directory', 'downloads', 'jobs', 'p', 'search',
-    'settings', 'subscriptions', 'turbo', 'wallet', ' friends', 'inventory',
-    'drops', 'moderator', 'dashboard'
+    'settings', 'subscriptions', 'turbo', 'wallet', 'friends', 'inventory',
+    'drops', 'moderator', 'dashboard', 'clips'
 }
+_ALLOWED_PROXY_DOMAINS = (
+    'ttvnw.net',
+    'cloudfront.net',
+    'twitch.tv',
+    'jtvnw.net',
+    'akamaized.net',
+    'akamaihd.net',
+    'fastly.net',
+)
 
 
 def parse_timestamp(t_str: str) -> float:
@@ -60,7 +69,7 @@ def extract_url_type(url: str):
             vid = qs.get('v', [''])[0].strip()
             if re.match(r'^[a-zA-Z0-9_-]{6,15}$', vid):
                 return 'youtube', vid, start_time
-        shorts_or_embed = re.match(r'^/(?:shorts|embed|v)/([a-zA-Z0-9_-]{6,15})/?$', parsed.path)
+        shorts_or_embed = re.match(r'^/(?:shorts|embed|v|live)/([a-zA-Z0-9_-]{6,15})/?$', parsed.path)
         if shorts_or_embed:
             return 'youtube', shorts_or_embed.group(1), start_time
 
@@ -69,7 +78,7 @@ def extract_url_type(url: str):
         if re.match(r'^[a-zA-Z0-9_-]{6,15}$', vid):
             return 'youtube', vid, start_time
 
-    if not hostname or not (hostname == 'twitch.tv' or hostname.endswith('.twitch.tv')):
+    if not hostname or not (hostname == 'twitch.tv' or hostname.endswith('.twitch.tv')) or hostname == 'clips.twitch.tv':
         return None, None, 0
 
     # Twitch VOD URLs: /videos/12345 or /channel/video/12345 or /channel/v/12345
@@ -77,12 +86,12 @@ def extract_url_type(url: str):
     if vod_match:
         return 'vod', vod_match.group(1), start_time
 
-    # Twitch Live channel URLs: /channel_name
-    channel_match = re.match(r'^/([a-zA-Z0-9_]{3,25})/?$', parsed.path)
+    # Twitch Live channel URLs: /channel_name (and common profile tabs like /home, /about, /schedule, /videos)
+    channel_match = re.match(r'^/([a-zA-Z0-9_]{3,25})(?:/(?:home|about|schedule|videos))?/?$', parsed.path)
     if channel_match:
         channel_login = channel_match.group(1).lower()
         if channel_login not in _TWITCH_RESERVED_PATHS:
-            return 'live', channel_match.group(1), 0
+            return 'live', channel_login, start_time
 
     return None, None, 0
 
@@ -123,7 +132,10 @@ def is_safe_proxy_url(url: str) -> bool:
         if re.match(r'^172\.(1[6-9]|2\d|3[0-1])\.', hostname):
             return False
 
-    return True
+    return any(
+        hostname == domain or hostname.endswith(f'.{domain}')
+        for domain in _ALLOWED_PROXY_DOMAINS
+    )
 
 
 def _proxify_uri(uri: str, base_url: str) -> str:

@@ -1,6 +1,8 @@
 document.addEventListener('DOMContentLoaded', () => {
+    const playerStage = document.getElementById('player-stage');
     const video = document.getElementById('video-player');
     const playerWrapper = document.getElementById('player-wrapper') || document.querySelector('.player-wrapper');
+    const controlsPanel = document.getElementById('controls-panel');
     const playerPlaceholder = document.getElementById('player-placeholder');
     const loadBtn = document.getElementById('load-btn');
     const urlInput = document.getElementById('vod-url');
@@ -15,6 +17,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const streamChannelDisplay = document.getElementById('stream-channel-display');
     const streamGameDisplay = document.getElementById('stream-game-display');
     const streamQualityBadge = document.getElementById('stream-quality-badge');
+    const streamVodIdBadge = document.getElementById('stream-vod-id-badge');
     const streamViewersDisplay = document.getElementById('stream-viewers-display');
 
     const liveIndicator = document.getElementById('live-indicator');
@@ -23,6 +26,15 @@ document.addEventListener('DOMContentLoaded', () => {
     const liveBehindBadge = document.getElementById('live-behind-badge');
     const timelineLiveBtn = document.getElementById('timeline-live-btn');
     const timelineLiveText = document.getElementById('timeline-live-text');
+
+    // Smart Live Resume & Checkpoint UI
+    const resumeLiveBanner = document.getElementById('resume-live-banner');
+    const resumeLiveText = document.getElementById('resume-live-text');
+    const resumeLiveJumpBtn = document.getElementById('resume-live-jump-btn');
+    const resumeLiveStayBtn = document.getElementById('resume-live-stay-btn');
+    const timelineCheckpoint = document.getElementById('timeline-checkpoint');
+    const checkpointJumpPill = document.getElementById('checkpoint-jump-pill');
+    const checkpointJumpText = document.getElementById('checkpoint-jump-text');
 
     const hlsToggleBtn = document.getElementById('hls-toggle-btn');
     const hlsUrlContainer = document.getElementById('hls-url-container');
@@ -70,10 +82,22 @@ document.addEventListener('DOMContentLoaded', () => {
     const watchAgainBtn = document.getElementById('watch-again-btn');
     const clearCacheBtn = document.getElementById('clear-cache-btn');
 
+    // Channels & History Sidebar elements
+    const channelsList = document.getElementById('channels-list');
+    const channelsLiveCount = document.getElementById('channels-live-count');
+    const refreshChannelsBtn = document.getElementById('refresh-channels-btn');
+    const toggleAddChannelBtn = document.getElementById('toggle-add-channel-btn');
+    const addChannelForm = document.getElementById('add-channel-form');
+    const addChannelInput = document.getElementById('add-channel-input');
+    const historyList = document.getElementById('watch-history-list');
+    const historyCountBadge = document.getElementById('history-count-badge');
+    const historyFilters = document.getElementById('history-filters');
+
     // Shortcuts Modal & OSD
     const shortcutsBtn = document.getElementById('shortcuts-btn');
     const shortcutsModal = document.getElementById('shortcuts-modal');
     const closeShortcutsBtn = document.getElementById('close-shortcuts-btn');
+    const playerBuffering = document.getElementById('player-buffering');
     const playerOsd = document.getElementById('player-osd');
     const osdIcon = document.getElementById('osd-icon');
     const osdText = document.getElementById('osd-text');
@@ -92,6 +116,21 @@ document.addEventListener('DOMContentLoaded', () => {
     let currentVodId = null;
     let currentVideoTitle = null;
     let currentChannelName = null;
+    let currentChannelLogin = null;
+    let currentAvatarUrl = null;
+    let currentGameName = null;
+    let currentCheckpointTs = null;
+    let pendingResumeTs = null;
+    let liveSaveHoldUntil = 0;
+    let pendingHistorySeekTs = null;
+    let isTransitioningMedia = false;
+    let resolveRequestId = 0;
+    let currentResolvedUrl = null;
+    let currentYoutubeVideoId = null;
+    let lastTokenRefreshAt = 0;
+    let bufferingTimer = null;
+    let clearConfirmTimer = null;
+
     let hls = null;
     let ytPlayer = null;
     let ytPlayerReady = false;
@@ -99,7 +138,13 @@ document.addEventListener('DOMContentLoaded', () => {
     let hasLoadedMedia = false;
     let isDraggingTimeline = false;
     let osdTimeout = null;
-    let lastFullscreenElement = null;
+    let fsIdleTimer = null;
+    let videoClickTimer = null;
+
+    // Sidebar State
+    let cachedHistoryData = {};
+    let activeHistoryFilter = 'in_progress'; // 'in_progress' | 'completed' | 'all'
+    let liveArchiveIds = new Set();
 
     const SPEED_STEPS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
 
@@ -167,17 +212,30 @@ document.addEventListener('DOMContentLoaded', () => {
         return `${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
     };
 
+    const formatViewers = (count) => {
+        if (typeof count !== 'number') return '';
+        if (count >= 1000) return `${(count / 1000).toFixed(1)}k`;
+        return count.toString();
+    };
+
     // Normalize user URL input (allows typing "ibai" or "twitch.tv/ibai" directly)
     const normalizeInputUrl = (raw) => {
         const trimmed = raw.trim();
         if (!trimmed) return '';
         if (/^[a-zA-Z0-9_]{3,25}$/.test(trimmed)) {
-            return `https://www.twitch.tv/${trimmed}`;
+            return `https://www.twitch.tv/${trimmed.toLowerCase()}`;
         }
         if (/^(www\.|m\.)?(twitch\.tv|youtube\.com|youtu\.be)\//i.test(trimmed)) {
             return `https://${trimmed}`;
         }
         return trimmed;
+    };
+
+    const loadUrlInPlayer = (targetUrl, explicitResumeTs = null) => {
+        pendingHistorySeekTs = explicitResumeTs;
+        urlInput.value = targetUrl;
+        if (clearUrlBtn) clearUrlBtn.classList.toggle('hidden', !targetUrl);
+        resolveAndPlay(targetUrl);
     };
 
     if (urlInput && clearUrlBtn) {
@@ -189,14 +247,26 @@ document.addEventListener('DOMContentLoaded', () => {
         urlInput.addEventListener('keydown', (e) => {
             if (e.key === 'Enter') {
                 e.preventDefault();
-                loadBtn.click();
+                pendingHistorySeekTs = null;
+                resolveAndPlay(urlInput.value);
                 urlInput.blur();
             }
         });
         clearUrlBtn.addEventListener('click', () => {
             urlInput.value = '';
             toggleClearBtn();
+            try {
+                history.replaceState(null, '', window.location.pathname + window.location.search);
+            } catch {}
             urlInput.focus();
+        });
+    }
+
+    if (streamChannelDisplay) {
+        streamChannelDisplay.addEventListener('click', () => {
+            if (currentChannelLogin) {
+                loadUrlInPlayer(`https://www.twitch.tv/${currentChannelLogin}`);
+            }
         });
     }
 
@@ -245,13 +315,13 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     document.getElementById('save-settings-btn').addEventListener('click', () => {
-        const sb3 = Math.max(1, parseInt(document.getElementById('sb3-input').value) || 30);
-        const sb2 = Math.max(1, parseInt(document.getElementById('sb2-input').value) || 15);
-        const sb1 = Math.max(1, parseInt(document.getElementById('sb1-input').value) || 5);
+        const sb3 = Math.max(1, parseInt(document.getElementById('sb3-input').value, 10) || 30);
+        const sb2 = Math.max(1, parseInt(document.getElementById('sb2-input').value, 10) || 15);
+        const sb1 = Math.max(1, parseInt(document.getElementById('sb1-input').value, 10) || 5);
 
-        const sf1 = Math.max(1, parseInt(document.getElementById('sf1-input').value) || 5);
-        const sf2 = Math.max(1, parseInt(document.getElementById('sf2-input').value) || 15);
-        const sf3 = Math.max(1, parseInt(document.getElementById('sf3-input').value) || 30);
+        const sf1 = Math.max(1, parseInt(document.getElementById('sf1-input').value, 10) || 5);
+        const sf2 = Math.max(1, parseInt(document.getElementById('sf2-input').value, 10) || 15);
+        const sf3 = Math.max(1, parseInt(document.getElementById('sf3-input').value, 10) || 30);
 
         skipIntervals = {
             backward: [sb3, sb2, sb1],
@@ -263,88 +333,465 @@ document.addEventListener('DOMContentLoaded', () => {
         showToast('Intervalos de salto guardados');
     });
 
-    // Watch History Management
-    const historyList = document.getElementById('watch-history-list');
-
+    // Relative timestamp helper
     const timeAgo = (unixTs) => {
-        if (!unixTs || unixTs === 0) return "hace tiempo";
+        if (!unixTs || unixTs === 0) return "guardado";
         const diff = (Date.now() / 1000) - unixTs;
-        if (diff < 60) return "ahora mismo";
+        if (diff < 60) return "ahora";
         if (diff < 3600) return `hace ${Math.floor(diff / 60)} min`;
         if (diff < 86400) return `hace ${Math.floor(diff / 3600)} h`;
         return `hace ${Math.floor(diff / 86400)} d`;
     };
 
-    const loadHistoryList = async () => {
+    // =========================================================================
+    // CHANNELS / PROFILES SECTION
+    // =========================================================================
+    const loadChannelsList = async (showSpinner = false) => {
+        if (!channelsList) return;
+        if (showSpinner && refreshChannelsBtn) refreshChannelsBtn.classList.add('spinning');
         try {
-            const res = await fetch('/api/history');
+            const res = await fetch('/api/channels');
+            if (!res.ok) return;
             const data = await res.json();
-            historyList.innerHTML = '';
+            const channels = data.channels || [];
 
-            const entries = Object.entries(data);
-            if (entries.length === 0) {
-                historyList.innerHTML = '<li class="history-item"><span class="history-meta">Sin videos recientes</span></li>';
+            liveArchiveIds = new Set();
+            let liveCount = 0;
+            channels.forEach((ch) => {
+                if (ch.is_live) {
+                    liveCount++;
+                    if (ch.stream && ch.stream.archive_id) {
+                        liveArchiveIds.add(String(ch.stream.archive_id));
+                    }
+                }
+            });
+
+            if (channelsLiveCount) {
+                if (liveCount > 0) {
+                    channelsLiveCount.textContent = `${liveCount} en vivo`;
+                    channelsLiveCount.classList.remove('hidden');
+                } else {
+                    channelsLiveCount.classList.add('hidden');
+                }
+            }
+
+            channelsList.innerHTML = '';
+            if (channels.length === 0) {
+                channelsList.innerHTML = '<li class="empty-sidebar-note">Tus canales de Twitch aparecerán aquí automáticamente al ver un directo o VOD, o pulsa <strong>+ Añadir</strong>.</li>';
+                renderHistoryItems();
                 return;
             }
 
-            entries.sort((a, b) => (b[1].last_watched || 0) - (a[1].last_watched || 0));
-
-            entries.forEach(([id, info]) => {
+            channels.forEach((ch) => {
                 const li = document.createElement('li');
-                li.className = 'history-item ' + (info.type || 'vod');
+                li.className = `channel-card${ch.is_live ? ' is-live' : ''}`;
+                li.tabIndex = 0;
 
-                const safeTitle = escapeHtml(info.title || id);
-                const platform = info.type === 'youtube' ? 'YouTube' : 'Twitch VOD';
-                const timeStr = formatTime(info.timestamp);
-                const lastWatchedStr = timeAgo(info.last_watched);
-                const progressPct = (info.duration && info.duration > 0)
-                    ? Math.min(100, Math.max(2, (info.timestamp / info.duration) * 100))
-                    : 0;
+                const safeName = escapeHtml(ch.display_name || ch.login);
+                const initial = escapeHtml((ch.display_name || ch.login || '?').charAt(0));
+                const avatarHtml = ch.avatar
+                    ? `<img class="channel-avatar" src="${escapeHtml(ch.avatar)}" alt="${safeName}">`
+                    : `<div class="channel-avatar-fallback">${initial}</div>`;
 
+                let subText = 'Offline';
+                let tooltip = `${ch.display_name || ch.login} — Offline`;
+                if (ch.is_live && ch.stream) {
+                    const game = ch.stream.game || 'En directo';
+                    const viewers = typeof ch.stream.viewers === 'number' ? ` • ${formatViewers(ch.stream.viewers)}` : '';
+                    subText = `${game}${viewers}`;
+                    tooltip = ch.stream.title || subText;
+                } else if (ch.latest_vod && ch.latest_vod.title) {
+                    subText = `Offline • Último: ${ch.latest_vod.title}`;
+                    tooltip = ch.latest_vod.title;
+                }
+
+                const isPinned = Boolean(ch.pinned);
+                li.title = tooltip;
                 li.innerHTML = `
-                    <div class="history-item-body">
-                        <span class="history-title" title="${safeTitle}">${safeTitle}</span>
-                        <span class="history-meta">${platform} &bull; ${timeStr} &bull; ${lastWatchedStr}</span>
+                    <div class="channel-card-left">
+                        <div class="channel-avatar-wrap">
+                            ${avatarHtml}
+                            ${ch.is_live ? '<span class="channel-live-dot"></span>' : ''}
+                        </div>
+                        <div class="channel-info">
+                            <div class="channel-name-row">
+                                <span class="channel-name">${safeName}</span>
+                                ${ch.is_live ? '<span class="channel-live-tag">EN VIVO</span>' : ''}
+                            </div>
+                            <span class="channel-sub">${escapeHtml(subText)}</span>
+                        </div>
                     </div>
-                    <div class="history-item-actions">
-                        <button class="history-delete-btn" title="Eliminar del historial" aria-label="Eliminar">&times;</button>
+                    <div class="channel-actions">
+                        ${(!ch.is_live && ch.latest_vod && ch.latest_vod.id)
+                            ? `<button class="channel-vod-btn" type="button" title="Reproducir último VOD guardado">Último VOD</button>`
+                            : ''}
+                        <button class="channel-pin-btn${isPinned ? ' pinned' : ''}" type="button" title="${isPinned ? 'Desfijar canal' : 'Fijar canal arriba'}" aria-label="${isPinned ? 'Desfijar' : 'Fijar'} ${safeName}">★</button>
+                        <button class="channel-remove-btn" type="button" title="Quitar de canales" aria-label="Quitar ${safeName}">&times;</button>
                     </div>
-                    ${progressPct > 0 ? `<div class="history-progress-bar"><div class="history-progress-fill" style="width:${progressPct}%"></div></div>` : ''}
                 `;
 
-                const deleteBtn = li.querySelector('.history-delete-btn');
-                if (deleteBtn) {
-                    deleteBtn.addEventListener('click', async (ev) => {
+                const vodBtn = li.querySelector('.channel-vod-btn');
+                if (vodBtn && ch.latest_vod && ch.latest_vod.id) {
+                    vodBtn.addEventListener('click', (ev) => {
+                        ev.stopPropagation();
+                        loadUrlInPlayer(`https://www.twitch.tv/videos/${ch.latest_vod.id}`);
+                    });
+                }
+
+                const pinBtn = li.querySelector('.channel-pin-btn');
+                if (pinBtn) {
+                    pinBtn.addEventListener('click', async (ev) => {
                         ev.stopPropagation();
                         try {
-                            await fetch(`/api/history/${encodeURIComponent(id)}`, { method: 'DELETE' });
-                            loadHistoryList();
-                            showToast('Eliminado del historial');
+                            await fetch(`/api/channels/${encodeURIComponent(ch.login)}`, {
+                                method: 'PATCH',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({ pinned: !isPinned }),
+                            });
+                            loadChannelsList(false);
+                            showToast(isPinned ? `${ch.display_name || ch.login} desfijado` : `${ch.display_name || ch.login} fijado arriba`);
                         } catch (err) {
-                            console.warn('Error deleting history item', err);
+                            console.warn('Error toggling channel pin', err);
                         }
                     });
                 }
 
-                li.addEventListener('click', () => {
-                    const url = info.type === 'youtube'
-                        ? `https://www.youtube.com/watch?v=${id}`
-                        : `https://www.twitch.tv/videos/${id}`;
-                    urlInput.value = url;
-                    if (clearUrlBtn) clearUrlBtn.classList.remove('hidden');
-                    loadBtn.click();
+                const removeBtn = li.querySelector('.channel-remove-btn');
+                if (removeBtn) {
+                    removeBtn.addEventListener('click', async (ev) => {
+                        ev.stopPropagation();
+                        try {
+                            await fetch(`/api/channels/${encodeURIComponent(ch.login)}`, { method: 'DELETE' });
+                            loadChannelsList(false);
+                            showToast(`Canal ${ch.display_name || ch.login} eliminado`);
+                        } catch (err) {
+                            console.warn('Error removing channel', err);
+                        }
+                    });
+                }
+
+                const openChannel = () => {
+                    loadUrlInPlayer(`https://www.twitch.tv/${ch.login}`);
+                };
+                li.addEventListener('click', openChannel);
+                li.addEventListener('keydown', (ev) => {
+                    if (ev.key === 'Enter' || ev.key === ' ') {
+                        ev.preventDefault();
+                        openChannel();
+                    }
                 });
 
-                historyList.appendChild(li);
+                channelsList.appendChild(li);
             });
+
+            // Refresh history & re-render so synced live/final VOD durations & live badges appear
+            await loadHistoryList();
+        } catch (err) {
+            console.warn('Failed to load channels', err);
+        } finally {
+            if (refreshChannelsBtn) refreshChannelsBtn.classList.remove('spinning');
+        }
+    };
+
+    if (refreshChannelsBtn) {
+        refreshChannelsBtn.addEventListener('click', () => loadChannelsList(true));
+    }
+
+    if (toggleAddChannelBtn && addChannelForm) {
+        toggleAddChannelBtn.addEventListener('click', () => {
+            const willShow = addChannelForm.classList.contains('hidden');
+            addChannelForm.classList.toggle('hidden', !willShow);
+            if (willShow && addChannelInput) addChannelInput.focus();
+        });
+    }
+
+    if (addChannelForm && addChannelInput) {
+        addChannelForm.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const val = addChannelInput.value.trim();
+            if (!val) return;
+            const submitBtn = document.getElementById('add-channel-submit');
+            if (submitBtn) submitBtn.disabled = true;
+            try {
+                const res = await fetch('/api/channels', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ channel: val }),
+                });
+                const data = await res.json();
+                if (!res.ok) {
+                    showToast(data.error || 'No se pudo añadir el canal');
+                } else {
+                    addChannelInput.value = '';
+                    addChannelForm.classList.add('hidden');
+                    showToast(`Canal ${data.channel.display_name} guardado`);
+                    loadChannelsList(false);
+                }
+            } catch {
+                showToast('Error de red al guardar canal');
+            } finally {
+                if (submitBtn) submitBtn.disabled = false;
+            }
+        });
+    }
+
+    // =========================================================================
+    // WATCH HISTORY SECTION (Spacious Cards + Filters + Live VOD Support)
+    // =========================================================================
+    const isEntryCompleted = (info) => {
+        if (info.is_live_vod) return false;
+        const dur = Number(info.duration || 0);
+        const ts = Number(info.timestamp || 0);
+        if (dur <= 0) return false;
+        return (ts / dur) >= 0.97 || (dur > 120 && (dur - ts) <= 20);
+    };
+
+    const renderHistoryItems = () => {
+        if (!historyList) return;
+        historyList.innerHTML = '';
+
+        const allEntries = Object.entries(cachedHistoryData || {});
+        let inProgressCount = 0;
+        let completedCount = 0;
+        allEntries.forEach(([id, info]) => {
+            const liveNow = liveArchiveIds.has(String(id));
+            if (!liveNow && isEntryCompleted(info)) completedCount += 1;
+            else inProgressCount += 1;
+        });
+
+        if (historyFilters) {
+            const btnInProg = historyFilters.querySelector('[data-filter="in_progress"]');
+            const btnComp = historyFilters.querySelector('[data-filter="completed"]');
+            const btnAll = historyFilters.querySelector('[data-filter="all"]');
+            if (btnInProg) btnInProg.textContent = inProgressCount > 0 ? `En curso (${inProgressCount})` : 'En curso';
+            if (btnComp) btnComp.textContent = completedCount > 0 ? `Vistos (${completedCount})` : 'Vistos';
+            if (btnAll) btnAll.textContent = allEntries.length > 0 ? `Todos (${allEntries.length})` : 'Todos';
+        }
+
+        if (allEntries.length === 0) {
+            if (historyCountBadge) historyCountBadge.textContent = '0';
+            historyList.innerHTML = '<li class="empty-sidebar-note">Sin videos recientes. Los directos con VOD y videos que reproduzcas guardarán aquí tu minuto exacto.</li>';
+            return;
+        }
+
+        allEntries.sort((a, b) => (b[1].last_watched || 0) - (a[1].last_watched || 0));
+
+        const filtered = allEntries.filter(([id, info]) => {
+            const liveNow = liveArchiveIds.has(String(id));
+            const done = !liveNow && isEntryCompleted(info);
+            if (activeHistoryFilter === 'in_progress') return !done;
+            if (activeHistoryFilter === 'completed') return done;
+            return true;
+        });
+
+        if (historyCountBadge) historyCountBadge.textContent = filtered.length.toString();
+
+        if (filtered.length === 0) {
+            const emptyMsg = activeHistoryFilter === 'completed'
+                ? 'Aún no tienes videos completados.'
+                : 'Todo al día. Tus videos terminados están en la pestaña «Vistos».';
+            historyList.innerHTML = `<li class="empty-sidebar-note">${emptyMsg}</li>`;
+            return;
+        }
+
+        filtered.forEach(([id, info]) => {
+            const li = document.createElement('li');
+            const isYoutube = info.type === 'youtube';
+            const isLiveNow = !isYoutube && liveArchiveIds.has(String(id));
+            const isPlayingNow = String(currentVodId) === String(id);
+            const completed = !isLiveNow && isEntryCompleted(info);
+
+            li.className = `history-item${isPlayingNow ? ' is-playing' : ''}`;
+            li.dataset.vodId = String(id);
+            li.tabIndex = 0;
+
+            const safeTitle = escapeHtml(info.title || `Video ${id}`);
+            const channelLabel = info.channel ? ` • ${escapeHtml(info.channel)}` : '';
+            let badgeClass = 'history-source-pill';
+            let badgeText = `Twitch${channelLabel}`;
+            if (isYoutube) {
+                badgeClass += ' youtube';
+                badgeText = `YouTube${channelLabel}`;
+            } else if (isLiveNow) {
+                badgeClass += ' live-now';
+                badgeText = `● En directo${channelLabel}`;
+            }
+
+            let mediaThumbHtml = '';
+            if (isYoutube) {
+                const ytThumb = `https://i.ytimg.com/vi/${encodeURIComponent(id)}/mqdefault.jpg`;
+                mediaThumbHtml = `<img class="history-yt-thumb" src="${ytThumb}" alt="" loading="lazy">`;
+            } else if (info.avatar) {
+                mediaThumbHtml = `<img class="history-avatar" src="${escapeHtml(info.avatar)}" alt="" loading="lazy">`;
+            } else if (info.channel) {
+                mediaThumbHtml = `<div class="history-avatar-fallback">${escapeHtml(info.channel.charAt(0))}</div>`;
+            }
+
+            const ts = Number(info.timestamp || 0);
+            const dur = Number(info.duration || 0);
+            const timeStr = formatTime(ts);
+            const totalStr = dur > 0 ? formatTime(dur) : null;
+            const lastWatchedStr = timeAgo(info.last_watched);
+
+            const rawPct = dur > 0 ? Math.min(100, Math.round((ts / dur) * 100)) : 0;
+            const barWidth = dur > 0 ? Math.min(100, Math.max(3, (ts / dur) * 100)) : 18;
+            const fillClass = `history-progress-fill${completed ? ' completed' : (isYoutube ? ' youtube' : '')}`;
+
+            const checkpointVal = Number(info.checkpoint || 0);
+            const hasCheckpoint = checkpointVal >= 45 && Math.abs(ts - checkpointVal) > 90;
+
+            li.innerHTML = `
+                <div class="history-top-row">
+                    <div class="history-badges">
+                        <span class="${badgeClass}">${badgeText}</span>
+                        ${isPlayingNow ? '<span class="history-playing-tag">Reproduciendo</span>' : ''}
+                    </div>
+                    <div class="history-top-right">
+                        <span class="history-ago">${lastWatchedStr}</span>
+                        <button class="history-delete-btn" type="button" title="Eliminar del historial" aria-label="Eliminar">&times;</button>
+                    </div>
+                </div>
+                <div class="history-media-row">
+                    ${mediaThumbHtml}
+                    <div class="history-title" title="${safeTitle}">${safeTitle}</div>
+                </div>
+                <div class="history-progress-section">
+                    <div class="history-progress-track">
+                        <div class="${fillClass}" style="width:${barWidth}%"></div>
+                    </div>
+                    <div class="history-telemetry-row">
+                        <span class="history-timecode"><strong>${timeStr}</strong>${totalStr ? ` / ${totalStr}` : ''}</span>
+                        <div class="history-status-group">
+                            ${hasCheckpoint ? `<button class="history-checkpoint-btn" type="button" title="Retomar en el marcador anterior (${formatTime(checkpointVal)})">↺ ${formatTime(checkpointVal)}</button>` : ''}
+                            ${dur > 0
+                                ? `<span class="history-pct-badge${completed ? ' completed' : ''}">${completed ? '✓ Visto' : `${rawPct}%`}</span>`
+                                : `<span class="history-pct-badge">Guardado</span>`}
+                        </div>
+                    </div>
+                </div>
+            `;
+
+            const deleteBtn = li.querySelector('.history-delete-btn');
+            if (deleteBtn) {
+                deleteBtn.addEventListener('click', async (ev) => {
+                    ev.stopPropagation();
+                    try {
+                        await fetch(`/api/history/${encodeURIComponent(id)}`, { method: 'DELETE' });
+                        loadHistoryList();
+                        showToast('Eliminado del historial');
+                    } catch (err) {
+                        console.warn('Error deleting history item', err);
+                    }
+                });
+            }
+
+            const cpBtn = li.querySelector('.history-checkpoint-btn');
+            if (cpBtn && hasCheckpoint) {
+                cpBtn.addEventListener('click', (ev) => {
+                    ev.stopPropagation();
+                    const targetUrl = isYoutube
+                        ? `https://www.youtube.com/watch?v=${id}`
+                        : (isLiveNow && info.channel_login
+                            ? `https://www.twitch.tv/${info.channel_login}`
+                            : `https://www.twitch.tv/videos/${id}`);
+                    loadUrlInPlayer(targetUrl, checkpointVal);
+                });
+            }
+
+            const openHistoryItem = () => {
+                const targetUrl = isYoutube
+                    ? `https://www.youtube.com/watch?v=${id}`
+                    : (isLiveNow && info.channel_login
+                        ? `https://www.twitch.tv/${info.channel_login}`
+                        : `https://www.twitch.tv/videos/${id}`);
+                // Pass explicit resume timestamp when re-opening an in-progress item (even if still live!)
+                const resumeTarget = completed ? 0 : ts;
+                loadUrlInPlayer(targetUrl, resumeTarget);
+            };
+
+            li.addEventListener('click', openHistoryItem);
+            li.addEventListener('keydown', (ev) => {
+                if (ev.key === 'Enter' || ev.key === ' ') {
+                    ev.preventDefault();
+                    openHistoryItem();
+                }
+            });
+
+            historyList.appendChild(li);
+        });
+    };
+
+    // Update the currently playing history card in place every 15s so hover & keyboard focus never flicker
+    const updateActiveHistoryCardInPlace = () => {
+        if (!historyList || !currentVodId) return;
+        const info = cachedHistoryData[currentVodId];
+        if (!info) {
+            renderHistoryItems();
+            return;
+        }
+        const liveNow = liveArchiveIds.has(String(currentVodId));
+        const completed = !liveNow && isEntryCompleted(info);
+        const existingCard = historyList.querySelector(`.history-item[data-vod-id="${CSS.escape(String(currentVodId))}"]`);
+        if (!existingCard || (activeHistoryFilter === 'in_progress' && completed)) {
+            renderHistoryItems();
+            return;
+        }
+        const ts = Number(info.timestamp || 0);
+        const dur = Number(info.duration || 0);
+        const barWidth = dur > 0 ? Math.min(100, Math.max(3, (ts / dur) * 100)) : 18;
+        const rawPct = dur > 0 ? Math.min(100, Math.round((ts / dur) * 100)) : 0;
+
+        const fillEl = existingCard.querySelector('.history-progress-fill');
+        if (fillEl) fillEl.style.width = `${barWidth}%`;
+        const timeEl = existingCard.querySelector('.history-timecode');
+        if (timeEl) {
+            timeEl.innerHTML = `<strong>${formatTime(ts)}</strong>${dur > 0 ? ` / ${formatTime(dur)}` : ''}`;
+        }
+        const pctEl = existingCard.querySelector('.history-pct-badge');
+        if (pctEl && dur > 0) {
+            pctEl.textContent = completed ? '✓ Visto' : `${rawPct}%`;
+        }
+        const agoEl = existingCard.querySelector('.history-ago');
+        if (agoEl) agoEl.textContent = timeAgo(info.last_watched);
+    };
+
+    const loadHistoryList = async () => {
+        try {
+            const res = await fetch('/api/history');
+            cachedHistoryData = await res.json();
+            renderHistoryItems();
         } catch (e) {
             console.warn("Failed to load history list", e);
         }
     };
 
-    loadHistoryList();
+    if (historyFilters) {
+        historyFilters.addEventListener('click', (e) => {
+            const btn = e.target.closest('.filter-chip');
+            if (!btn) return;
+            activeHistoryFilter = btn.dataset.filter || 'all';
+            historyFilters.querySelectorAll('.filter-chip').forEach((el) => {
+                const isActive = el === btn;
+                el.classList.toggle('active', isActive);
+                el.setAttribute('aria-selected', isActive ? 'true' : 'false');
+            });
+            renderHistoryItems();
+        });
+    }
 
-    // Theater Mode
+    loadHistoryList();
+    loadChannelsList(false);
+
+    // Refresh channel live statuses quietly every 90s when tab is visible
+    setInterval(() => {
+        if (document.visibilityState === 'visible') {
+            loadChannelsList(false);
+        }
+    }, 90000);
+
+    // =========================================================================
+    // THEATER & TRUE CUSTOM FULLSCREEN (Zero Stuck Native Video Chrome!)
+    // =========================================================================
     if (theaterBtn) {
         theaterBtn.addEventListener('click', () => {
             document.body.classList.toggle('theater-mode');
@@ -355,67 +802,113 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
-    // Unified Fullscreen Logic — Fixes the stacked fullscreen conflict between .player-wrapper and <video>
     const getFullscreenElement = () => {
         return document.fullscreenElement || document.webkitFullscreenElement || null;
     };
 
+    const clearFsIdleTimer = () => {
+        if (fsIdleTimer) {
+            clearTimeout(fsIdleTimer);
+            fsIdleTimer = null;
+        }
+        if (playerStage) playerStage.classList.remove('fs-idle');
+    };
+
+    const scheduleFsIdle = () => {
+        clearFsIdleTimer();
+        if (!getFullscreenElement() || !playerStage) return;
+        fsIdleTimer = setTimeout(() => {
+            if (!getFullscreenElement()) return;
+            if (isPaused() || isDraggingTimeline) return;
+            const activeTag = document.activeElement ? document.activeElement.tagName : '';
+            if (activeTag === 'INPUT' || activeTag === 'SELECT') return;
+            if (controlsPanel && controlsPanel.matches(':hover')) return;
+            if (resumeLiveBanner && !resumeLiveBanner.classList.contains('hidden') && resumeLiveBanner.matches(':hover')) return;
+            playerStage.classList.add('fs-idle');
+        }, 2400);
+    };
+
     const syncFullscreenUI = () => {
-        const fsEl = getFullscreenElement();
-        const isFs = Boolean(fsEl);
+        const isFs = Boolean(getFullscreenElement());
         if (fsEnterIcon && fsExitIcon) {
             fsEnterIcon.classList.toggle('hidden', isFs);
             fsExitIcon.classList.toggle('hidden', !isFs);
         }
+        // Blur any active button/video so browser focus states never linger in fullscreen
+        if (document.activeElement && document.activeElement !== document.body) {
+            const tag = document.activeElement.tagName;
+            if (tag !== 'INPUT') {
+                try { document.activeElement.blur(); } catch {}
+            }
+        }
+        if (isFs) scheduleFsIdle();
+        else clearFsIdleTimer();
     };
 
     const toggleFullscreen = async () => {
         const currentFs = getFullscreenElement();
         if (currentFs) {
             try {
-                if (document.exitFullscreen) {
-                    await document.exitFullscreen();
-                } else if (document.webkitExitFullscreen) {
-                    document.webkitExitFullscreen();
-                }
+                if (document.exitFullscreen) await document.exitFullscreen();
+                else if (document.webkitExitFullscreen) document.webkitExitFullscreen();
             } catch (err) {
                 console.warn('Error exiting fullscreen:', err);
             }
             return;
         }
 
-        // Request fullscreen on the actual active media element so native video controls
-        // and custom controls share the exact same fullscreen root.
-        let targetEl = playerWrapper;
-        if (activePlatform === 'twitch' && !video.classList.contains('hidden')) {
-            targetEl = video;
-        }
-
+        const targetEl = playerStage || playerWrapper;
         try {
-            if (targetEl.requestFullscreen) {
-                await targetEl.requestFullscreen();
-            } else if (targetEl.webkitRequestFullscreen) {
-                targetEl.webkitRequestFullscreen();
-            }
+            if (targetEl.requestFullscreen) await targetEl.requestFullscreen();
+            else if (targetEl.webkitRequestFullscreen) targetEl.webkitRequestFullscreen();
         } catch (err) {
             console.warn('Error entering fullscreen:', err);
         }
     };
 
-    document.addEventListener('fullscreenchange', () => {
-        const currentFs = getFullscreenElement();
-        // Guard against nested fullscreen stack (if playerWrapper was fullscreen and user clicked native video fullscreen button)
-        if (lastFullscreenElement === playerWrapper && currentFs === video) {
-            lastFullscreenElement = null;
-            document.exitFullscreen().catch(() => {});
-            return;
-        }
-        lastFullscreenElement = currentFs;
-        syncFullscreenUI();
-    });
+    document.addEventListener('fullscreenchange', syncFullscreenUI);
+    document.addEventListener('webkitfullscreenchange', syncFullscreenUI);
+
+    if (playerStage) {
+        ['pointermove', 'pointerdown', 'wheel'].forEach((evtName) => {
+            playerStage.addEventListener(evtName, () => {
+                if (getFullscreenElement()) scheduleFsIdle();
+            }, { passive: true });
+        });
+    }
 
     if (fullscreenBtn) {
         fullscreenBtn.addEventListener('click', () => toggleFullscreen());
+    }
+
+    // Clean Single-Click (Play/Pause) vs Double-Click (Fullscreen) on Video Stage
+    if (playerWrapper) {
+        playerWrapper.addEventListener('click', (e) => {
+            if (!hasLoadedMedia || activePlatform !== 'twitch') return;
+            if (playerPlaceholder && !playerPlaceholder.classList.contains('hidden')) return;
+            if (e.target !== video && e.target !== playerWrapper) return;
+
+            if (videoClickTimer) {
+                clearTimeout(videoClickTimer);
+                videoClickTimer = null;
+                return;
+            }
+            videoClickTimer = setTimeout(() => {
+                videoClickTimer = null;
+                togglePlayPause(true);
+            }, 200);
+        });
+
+        playerWrapper.addEventListener('dblclick', (e) => {
+            if (!hasLoadedMedia || activePlatform !== 'twitch') return;
+            if (e.target !== video && e.target !== playerWrapper) return;
+            e.preventDefault();
+            if (videoClickTimer) {
+                clearTimeout(videoClickTimer);
+                videoClickTimer = null;
+            }
+            toggleFullscreen();
+        });
     }
 
     // Picture-in-Picture
@@ -441,7 +934,9 @@ document.addEventListener('DOMContentLoaded', () => {
         pipBtn.addEventListener('click', () => togglePiP());
     }
 
-    // Audio / Volume Controls
+    // =========================================================================
+    // AUDIO, SPEED & QUALITY CONTROLS
+    // =========================================================================
     const getVolume = () => {
         if (activePlatform === 'youtube' && ytPlayer && ytPlayer.getVolume) {
             return (ytPlayer.getVolume() || 0) / 100;
@@ -507,7 +1002,6 @@ document.addEventListener('DOMContentLoaded', () => {
         syncVolumeUI();
     };
 
-    // Restore saved volume
     const savedVol = parseFloat(localStorage.getItem('witchVolume'));
     if (!isNaN(savedVol) && savedVol >= 0 && savedVol <= 1) {
         video.volume = savedVol;
@@ -522,7 +1016,6 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     video.addEventListener('volumechange', syncVolumeUI);
 
-    // Playback Speed Control
     const setPlaybackSpeed = (rate, showHud = true) => {
         const clampedRate = Math.max(0.25, Math.min(2, rate));
         if (activePlatform === 'youtube' && ytPlayer && ytPlayer.setPlaybackRate) {
@@ -550,7 +1043,32 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
-    // Core Player Getters & Actions
+    const formatHlsLevelLabel = (lvl, isBest = false) => {
+        const h = lvl.height ? `${lvl.height}p` : 'Source';
+        const fps = lvl.frameRate && lvl.frameRate > 30 ? `${Math.round(lvl.frameRate)}` : '';
+        return `${h}${fps}${isBest ? ' (Máx)' : ''}`;
+    };
+
+    if (qualitySelect) {
+        qualitySelect.addEventListener('change', (e) => {
+            if (!hls || !hls.levels) return;
+            const idx = parseInt(e.target.value, 10);
+            hls.currentLevel = idx;
+            hls.nextLevel = idx;
+            hls.loadLevel = idx;
+            if (idx === -1) {
+                showOsd('Calidad Auto');
+            } else if (hls.levels[idx]) {
+                const label = formatHlsLevelLabel(hls.levels[idx]);
+                if (streamQualityBadge) streamQualityBadge.textContent = label;
+                showOsd(`Calidad ${label}`);
+            }
+        });
+    }
+
+    // =========================================================================
+    // CORE PLAYER GETTERS,HLS DVR ENGINE & CHECKPOINT UI
+    // =========================================================================
     const getSeekableRange = () => {
         if (activePlatform === 'youtube') {
             const dur = ytPlayer && ytPlayer.getDuration ? ytPlayer.getDuration() || 0 : 0;
@@ -595,6 +1113,8 @@ document.addEventListener('DOMContentLoaded', () => {
             iconPlay.classList.toggle('hidden', !paused);
             iconPause.classList.toggle('hidden', paused);
         }
+        if (paused) clearFsIdleTimer();
+        else if (getFullscreenElement()) scheduleFsIdle();
     };
 
     const playVideo = () => {
@@ -623,6 +1143,7 @@ document.addEventListener('DOMContentLoaded', () => {
     };
 
     const togglePlayPause = (showHud = true) => {
+        if (!hasLoadedMedia) return;
         if (isPaused()) {
             playVideo();
             if (showHud) showOsd('Reproducir', '<polygon points="6 4 20 12 6 20 6 4" fill="currentColor"/>');
@@ -632,13 +1153,34 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     };
 
+    const showBufferingSpinner = () => {
+        if (!playerBuffering || !hasLoadedMedia || activePlatform !== 'twitch') return;
+        if (bufferingTimer) clearTimeout(bufferingTimer);
+        bufferingTimer = setTimeout(() => {
+            if (!video.paused) playerBuffering.classList.remove('hidden');
+        }, 180);
+    };
+
+    const hideBufferingSpinner = () => {
+        if (bufferingTimer) {
+            clearTimeout(bufferingTimer);
+            bufferingTimer = null;
+        }
+        if (playerBuffering) playerBuffering.classList.add('hidden');
+    };
+
+    video.addEventListener('waiting', showBufferingSpinner);
+    video.addEventListener('seeking', showBufferingSpinner);
+    ['playing', 'canplay', 'seeked', 'pause', 'ended', 'error'].forEach((evt) => {
+        video.addEventListener(evt, hideBufferingSpinner);
+    });
+
     video.addEventListener('play', () => syncPlayPauseIcons(false));
     video.addEventListener('pause', () => {
         syncPlayPauseIcons(true);
         if (isLiveMode) updateLiveStatusUI();
     });
 
-    // Helper to pick the absolute best HLS quality level (Source / max resolution / max FPS / max bitrate)
     const selectBestHlsLevel = (levels) => {
         if (!levels || levels.length === 0) return -1;
         let bestIdx = levels.length - 1;
@@ -652,7 +1194,6 @@ document.addEventListener('DOMContentLoaded', () => {
             const fps = lvl.frameRate || 30;
             const bitrate = lvl.bitrate || 0;
 
-            // Prioritize Source ("chunked"), then resolution, then frameRate, then bitrate
             const score = (isSource * 1e15) + (pixels * 1e7) + (fps * 1e5) + (bitrate / 100);
             if (score >= bestScore) {
                 bestScore = score;
@@ -663,24 +1204,50 @@ document.addEventListener('DOMContentLoaded', () => {
         return bestIdx;
     };
 
-    // YouTube-Style Live DVR Rewind & "Jump to Live Edge" ("Ir a lo último")
-    const attachHlsSource = (sourceUrl, onReadyCallback = null) => {
+    const populateQualityMenu = (levels, bestIdx) => {
+        if (!qualitySelect || !qualitySelectWrap) return;
+        if (!levels || levels.length <= 1) {
+            qualitySelectWrap.classList.add('hidden');
+            return;
+        }
+        qualitySelect.innerHTML = '';
+        const indexed = levels.map((lvl, idx) => ({ lvl, idx }));
+        indexed.sort((a, b) => (b.lvl.height || 0) - (a.lvl.height || 0) || (b.lvl.bitrate || 0) - (a.lvl.bitrate || 0));
+        indexed.forEach(({ lvl, idx }) => {
+            const opt = document.createElement('option');
+            opt.value = String(idx);
+            opt.textContent = formatHlsLevelLabel(lvl, idx === bestIdx);
+            if (idx === bestIdx) opt.selected = true;
+            qualitySelect.appendChild(opt);
+        });
+        const autoOpt = document.createElement('option');
+        autoOpt.value = '-1';
+        autoOpt.textContent = 'Auto';
+        qualitySelect.appendChild(autoOpt);
+        qualitySelectWrap.classList.remove('hidden');
+    };
+
+    const attachHlsSource = (sourceUrl, { onReady = null, onFatalFallback = null, autoLiveDetect = false, startPosition = -1 } = {}) => {
         if (hls) {
             hls.destroy();
             hls = null;
         }
+        let readyFired = false;
+
         if (Hls.isSupported()) {
             hls = new Hls({
-                liveSyncDurationCount: 3,
-                liveMaxLatencyDurationCount: 10,
-                backBufferLength: 7200, // Keep up to 2 hours of live buffer in memory for instant rewind
-                capLevelToPlayerSize: false, // Never limit quality to window size
-                abrEwmaDefaultEstimate: 50000000, // Assume 50 Mbps from segment 0 so it starts directly at max quality
+                startPosition: (typeof startPosition === 'number' && startPosition > 0) ? startPosition : -1,
+                liveSyncDurationCount: 2,
+                // Disable forced latency catchup so rewinding hours back in Live DVR never snaps back automatically
+                liveMaxLatencyDurationCount: Infinity,
+                backBufferLength: 7200,
+                capLevelToPlayerSize: false,
+                abrEwmaDefaultEstimate: 50000000,
             });
             hls.loadSource(sourceUrl);
             hls.attachMedia(video);
+
             hls.on(Hls.Events.MANIFEST_PARSED, (event, data) => {
-                // Always lock onto the highest available quality for both Live and VODs
                 if (data.levels && data.levels.length > 0) {
                     const bestLevel = selectBestHlsLevel(data.levels);
                     if (bestLevel >= 0) {
@@ -689,23 +1256,66 @@ document.addEventListener('DOMContentLoaded', () => {
                         hls.nextLevel = bestLevel;
                         hls.loadLevel = bestLevel;
 
+                        populateQualityMenu(data.levels, bestLevel);
                         const chosen = data.levels[bestLevel];
                         if (streamQualityBadge && chosen) {
-                            const hLabel = chosen.height ? `${chosen.height}p` : 'Source';
-                            const fpsLabel = chosen.frameRate && chosen.frameRate > 30 ? `${Math.round(chosen.frameRate)}` : '';
-                            streamQualityBadge.textContent = `${hLabel}${fpsLabel} • Max`;
+                            streamQualityBadge.textContent = formatHlsLevelLabel(chosen, true);
                             streamQualityBadge.classList.remove('hidden');
                         }
                     }
                 }
-                if (onReadyCallback) onReadyCallback();
-                else video.play().catch(() => {});
             });
+
+            hls.on(Hls.Events.LEVEL_LOADED, (event, data) => {
+                // If user opened an active broadcast via VOD URL, auto-enable Live DVR UI!
+                if (autoLiveDetect && data && data.details && data.details.live && !isLiveMode) {
+                    isUsingDvrSource = true;
+                    setLiveMode(true, true);
+                    if (platformBadge) {
+                        platformBadge.textContent = 'Twitch Live DVR';
+                        platformBadge.classList.add('live');
+                    }
+                    if (!video.dataset.startTs && hls && typeof hls.liveSyncPosition === 'number' && hls.liveSyncPosition > 0) {
+                        video.currentTime = hls.liveSyncPosition;
+                    }
+                }
+                if (!readyFired) {
+                    readyFired = true;
+                    if (onReady) onReady(data.details);
+                    else video.play().catch(() => {});
+                }
+            });
+
+            let netRetryCount = 0;
+            hls.on(Hls.Events.FRAG_LOADED, () => {
+                netRetryCount = 0;
+            });
+
             hls.on(Hls.Events.ERROR, (event, errData) => {
                 if (errData.fatal) {
                     if (errData.type === Hls.ErrorTypes.MEDIA_ERROR) {
                         hls.recoverMediaError();
+                    } else if (!readyFired && onFatalFallback) {
+                        onFatalFallback();
+                    } else if (readyFired && errData.type === Hls.ErrorTypes.NETWORK_ERROR) {
+                        const httpCode = errData.response && errData.response.code ? Number(errData.response.code) : 0;
+                        if (netRetryCount < 2 && httpCode !== 401 && httpCode !== 403) {
+                            netRetryCount += 1;
+                            setTimeout(() => {
+                                if (hls) hls.startLoad();
+                            }, 1000 * netRetryCount);
+                        } else if (currentResolvedUrl && (Date.now() - lastTokenRefreshAt) > 20000) {
+                            lastTokenRefreshAt = Date.now();
+                            const resumeSpot = getCurrentTime();
+                            showToast('Renovando sesión del stream...');
+                            loadUrlInPlayer(currentResolvedUrl, resumeSpot > 5 ? resumeSpot : null);
+                        } else {
+                            hideBufferingSpinner();
+                            showError("El stream se encontró, pero la reproducción se interrumpió o ha finalizado.");
+                            loadBtn.disabled = false;
+                        }
                     } else {
+                        hideBufferingSpinner();
                         showError("El stream se encontró, pero la reproducción se interrumpió o ha finalizado.");
                         loadBtn.disabled = false;
                     }
@@ -714,7 +1324,8 @@ document.addEventListener('DOMContentLoaded', () => {
         } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
             video.src = sourceUrl;
             video.addEventListener('loadedmetadata', () => {
-                if (onReadyCallback) onReadyCallback();
+                readyFired = true;
+                if (onReady) onReady(null);
                 else video.play().catch(() => {});
             }, { once: true });
         } else {
@@ -722,56 +1333,130 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     };
 
-    // Switch transparently to Twitch's active broadcast DVR archive when rewinding before the live buffer start
     const switchToLiveDvr = (secondsBehindLive) => {
         if (!liveDvrUrl || isUsingDvrSource) return false;
         isUsingDvrSource = true;
-        showOsd('Rebobinando directo (DVR)...');
-        attachHlsSource(liveDvrUrl, () => {
-            const applySeek = () => {
-                const range = getSeekableRange();
-                const target = Math.max(range.start, range.end - secondsBehindLive);
-                video.currentTime = target;
-                video.play().catch(() => {});
-                updateLiveStatusUI();
-            };
-            if (video.readyState >= 1) applySeek();
-            else video.addEventListener('loadedmetadata', applySeek, { once: true });
+        showOsd('Cargando línea de tiempo DVR...');
+        attachHlsSource(liveDvrUrl, {
+            onReady: () => {
+                const applySeek = () => {
+                    const range = getSeekableRange();
+                    const target = Math.max(range.start, range.end - secondsBehindLive);
+                    video.currentTime = target;
+                    video.play().catch(() => {});
+                    updateLiveStatusUI();
+                };
+                if (video.readyState >= 1) applySeek();
+                else video.addEventListener('loadedmetadata', applySeek, { once: true });
+            },
+            onFatalFallback: () => {
+                isUsingDvrSource = false;
+                if (liveStreamUrl) attachHlsSource(liveStreamUrl);
+            }
         });
         return true;
     };
 
-    // Jump right back to the Live Edge ("Ir al último")
     const jumpToLiveEdge = () => {
         if (!isLiveMode) return;
+        const prevPos = pendingResumeTs !== null ? pendingResumeTs : getCurrentTime();
+        pendingResumeTs = null;
+        liveSaveHoldUntil = 0;
+        if (resumeLiveBanner) resumeLiveBanner.classList.add('hidden');
+
         setPlaybackSpeed(1, false);
-        if (isUsingDvrSource && liveStreamUrl) {
-            isUsingDvrSource = false;
-            showOsd('EN VIVO • Al último');
-            attachHlsSource(liveStreamUrl, () => {
-                video.play().catch(() => {});
-                updateLiveStatusUI();
-            });
-            return;
-        }
         const range = getSeekableRange();
-        const liveSync = (hls && hls.liveSyncPosition) ? hls.liveSyncPosition : Math.max(range.start, range.end - 1.5);
-        seekTo(liveSync);
+        const syncPos = (hls && typeof hls.liveSyncPosition === 'number' && hls.liveSyncPosition > 0)
+            ? hls.liveSyncPosition
+            : Math.max(range.start, range.end - (isUsingDvrSource ? 12 : 2));
+        seekTo(syncPos);
         playVideo();
         showOsd('EN VIVO • Al último');
         updateLiveStatusUI();
+
+        if (isUsingDvrSource && canTrackCurrentMedia()) {
+            const jumpedAhead = (syncPos - prevPos) > 300 && prevPos >= 60;
+            saveHistory(syncPos).then(() => {
+                loadHistoryList();
+                if (jumpedAhead && currentCheckpointTs) {
+                    showToast(`Marcador guardado en ${formatTime(currentCheckpointTs)}`);
+                }
+            });
+        }
     };
 
     if (liveEdgeBtn) liveEdgeBtn.addEventListener('click', jumpToLiveEdge);
     if (timelineLiveBtn) timelineLiveBtn.addEventListener('click', jumpToLiveEdge);
 
+    // Checkpoint UI Helpers
+    const updateCheckpointUI = () => {
+        const range = getSeekableRange();
+        const span = range.end - range.start;
+        const cur = getCurrentTime();
+        const validCp = currentCheckpointTs && currentCheckpointTs >= 45 && span > 0 && currentCheckpointTs < range.end - 30 && Math.abs(cur - currentCheckpointTs) > 60;
+
+        if (timelineCheckpoint) {
+            if (validCp) {
+                const pct = Math.max(0, Math.min(100, ((currentCheckpointTs - range.start) / span) * 100));
+                timelineCheckpoint.style.left = `${pct}%`;
+                timelineCheckpoint.title = `Marcador anterior: ${formatTime(currentCheckpointTs)}`;
+                timelineCheckpoint.classList.remove('hidden');
+            } else {
+                timelineCheckpoint.classList.add('hidden');
+            }
+        }
+
+        if (checkpointJumpPill && checkpointJumpText) {
+            if (validCp) {
+                checkpointJumpText.textContent = `↺ Marcador ${formatTime(currentCheckpointTs)}`;
+                checkpointJumpPill.classList.remove('hidden');
+            } else {
+                checkpointJumpPill.classList.add('hidden');
+            }
+        }
+    };
+
+    if (checkpointJumpPill) {
+        checkpointJumpPill.addEventListener('click', () => {
+            if (!currentCheckpointTs) return;
+            const target = currentCheckpointTs;
+            currentCheckpointTs = null;
+            pendingResumeTs = null;
+            liveSaveHoldUntil = 0;
+            if (resumeLiveBanner) resumeLiveBanner.classList.add('hidden');
+            seekTo(target);
+            playVideo();
+            showOsd(`↺ ${formatTime(target)}`);
+            saveHistory(target, { clearCheckpoint: true }).then(() => loadHistoryList());
+            updateCheckpointUI();
+        });
+    }
+
+    if (resumeLiveStayBtn) {
+        resumeLiveStayBtn.addEventListener('click', () => {
+            pendingResumeTs = null;
+            liveSaveHoldUntil = 0;
+            if (resumeLiveBanner) resumeLiveBanner.classList.add('hidden');
+            playVideo();
+            showOsd(`Siguiendo desde ${formatTime(getCurrentTime())}`);
+            saveHistory(getCurrentTime()).then(() => renderHistoryItems());
+        });
+    }
+
+    if (resumeLiveJumpBtn) {
+        resumeLiveJumpBtn.addEventListener('click', () => {
+            jumpToLiveEdge();
+        });
+    }
+
     const updateLiveStatusUI = () => {
         if (!isLiveMode) return;
         const range = getSeekableRange();
+        const span = Math.max(0, range.end - range.start);
         const cur = getCurrentTime();
-        const rawBehind = Math.max(0, range.end - cur);
-        const behindSeconds = isUsingDvrSource ? Math.max(12, rawBehind) : rawBehind;
-        const atLiveEdge = !isUsingDvrSource && !video.paused && behindSeconds <= 7.5;
+        const behindSeconds = Math.max(0, range.end - cur);
+        const liveThreshold = isUsingDvrSource ? 24 : 8;
+        const atLiveEdge = !video.paused && behindSeconds <= liveThreshold;
 
         if (liveEdgeBtn) {
             liveEdgeBtn.classList.toggle('at-live', atLiveEdge);
@@ -782,23 +1467,27 @@ document.addEventListener('DOMContentLoaded', () => {
             timelineLiveBtn.classList.toggle('behind-live', !atLiveEdge);
         }
 
+        const relCurrent = Math.max(0, cur - range.start);
+        currentTimeEl.textContent = formatTime(relCurrent);
+
         if (atLiveEdge) {
             if (liveEdgeLabel) liveEdgeLabel.textContent = 'EN VIVO';
             if (liveBehindBadge) liveBehindBadge.classList.add('hidden');
             if (timelineLiveText) timelineLiveText.textContent = 'EN VIVO • AL DÍA';
-            currentTimeEl.textContent = formatTime(Math.max(0, cur - range.start));
-            totalTimeEl.textContent = 'EN VIVO';
+            totalTimeEl.textContent = span > 60 ? `${formatTime(span)} (EN VIVO)` : 'EN VIVO';
         } else {
             const behindFormatted = formatShortTime(behindSeconds);
             if (liveEdgeLabel) liveEdgeLabel.textContent = `-${behindFormatted}`;
             if (liveBehindBadge) liveBehindBadge.classList.remove('hidden');
             if (timelineLiveText) timelineLiveText.textContent = `-${behindFormatted} • IR AL ÚLTIMO ⏭`;
-            currentTimeEl.textContent = formatTime(Math.max(0, cur - range.start));
-            totalTimeEl.textContent = `-${behindFormatted} del directo`;
+            totalTimeEl.textContent = span > 60 ? `${formatTime(span)} (-${behindFormatted})` : `-${behindFormatted} del directo`;
         }
+        updateCheckpointUI();
     };
 
-    // Unified Skip Function (works seamlessly in both VOD and Live!)
+    // =========================================================================
+    // SKIP, TIMELINE SCRUBBER (Unified Pointer Events) & KEYBOARD SHORTCUTS
+    // =========================================================================
     const skip = (amount) => {
         if (!hasLoadedMedia) return;
         const range = getSeekableRange();
@@ -808,14 +1497,12 @@ document.addEventListener('DOMContentLoaded', () => {
             const cur = getCurrentTime();
             const target = cur + amount;
 
-            // If rewinding before the start of the current live buffer, seamlessly switch to DVR archive if available!
             if (amount < 0 && target < range.start + 1 && !isUsingDvrSource && liveDvrUrl) {
                 const currentBehind = Math.max(0, range.end - cur);
                 switchToLiveDvr(currentBehind + Math.abs(amount));
                 return;
             }
 
-            // If skipping forward reaches the live edge while on DVR, snap back to real-time live stream
             if (amount > 0 && target >= range.end - 2) {
                 jumpToLiveEdge();
                 return;
@@ -846,7 +1533,6 @@ document.addEventListener('DOMContentLoaded', () => {
 
     playPauseBtn.addEventListener('click', () => togglePlayPause(true));
 
-    // Interactive Timeline Scrubber Logic
     const updateTimelineUI = () => {
         if (!timelineProgress || !timelineThumb) return;
         const range = getSeekableRange();
@@ -870,13 +1556,14 @@ document.addEventListener('DOMContentLoaded', () => {
             const bufPct = Math.max(0, Math.min(100, ((bufEnd - range.start) / span) * 100));
             timelineBuffer.style.width = `${bufPct}%`;
         }
+        updateCheckpointUI();
     };
 
     if (timelineBarWrap) {
         const getFractionFromEvent = (ev) => {
             const rect = timelineBarWrap.getBoundingClientRect();
-            const clientX = ev.touches ? ev.touches[0].clientX : ev.clientX;
-            return Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+            const clientX = typeof ev.clientX === 'number' ? ev.clientX : (ev.touches && ev.touches[0] ? ev.touches[0].clientX : rect.left);
+            return Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
         };
 
         const previewTimeline = (ev) => {
@@ -886,11 +1573,12 @@ document.addEventListener('DOMContentLoaded', () => {
             if (timelineTooltip && span > 0) {
                 timelineTooltip.classList.remove('hidden');
                 timelineTooltip.style.left = `${frac * 100}%`;
+                const posTime = formatTime(range.start + frac * span);
                 if (isLiveMode) {
                     const behind = Math.round((1 - frac) * span);
-                    timelineTooltip.textContent = behind <= 3 ? 'EN VIVO' : `-${formatShortTime(behind)}`;
+                    timelineTooltip.textContent = behind <= 10 ? `${posTime} • EN VIVO` : `${posTime} (-${formatShortTime(behind)})`;
                 } else {
-                    timelineTooltip.textContent = formatTime(range.start + frac * span);
+                    timelineTooltip.textContent = posTime;
                 }
             }
         };
@@ -901,7 +1589,6 @@ document.addEventListener('DOMContentLoaded', () => {
             const range = getSeekableRange();
             const span = range.end - range.start;
 
-            // If user clicks near the start of a newly-opened Live stream with DVR available, switch to full DVR
             if (isLiveMode && !isUsingDvrSource && liveDvrUrl && span < 120 && frac < 0.85) {
                 const targetBehind = Math.max(15, Math.round((1 - frac) * 300));
                 switchToLiveDvr(targetBehind);
@@ -909,9 +1596,13 @@ document.addEventListener('DOMContentLoaded', () => {
             }
 
             if (span <= 0) return;
-            if (isLiveMode && frac >= 0.985) {
+            if (isLiveMode && frac >= 0.99) {
                 jumpToLiveEdge();
                 return;
+            }
+            if (pendingResumeTs !== null) {
+                pendingResumeTs = null;
+                if (resumeLiveBanner) resumeLiveBanner.classList.add('hidden');
             }
             const targetTime = range.start + frac * span;
             seekTo(targetTime);
@@ -919,21 +1610,24 @@ document.addEventListener('DOMContentLoaded', () => {
             updateTimelineUI();
         };
 
-        timelineBarWrap.addEventListener('mousemove', (ev) => {
+        timelineBarWrap.addEventListener('pointermove', (ev) => {
             previewTimeline(ev);
             if (isDraggingTimeline) commitTimelineSeek(ev);
         });
-        timelineBarWrap.addEventListener('mouseleave', () => {
+        timelineBarWrap.addEventListener('pointerleave', () => {
             if (timelineTooltip && !isDraggingTimeline) timelineTooltip.classList.add('hidden');
         });
-        timelineBarWrap.addEventListener('mousedown', (ev) => {
+        timelineBarWrap.addEventListener('pointerdown', (ev) => {
             isDraggingTimeline = true;
+            try { timelineBarWrap.setPointerCapture(ev.pointerId); } catch {}
             commitTimelineSeek(ev);
         });
-        window.addEventListener('mouseup', () => {
+        timelineBarWrap.addEventListener('pointerup', (ev) => {
             if (isDraggingTimeline) {
                 isDraggingTimeline = false;
+                try { timelineBarWrap.releasePointerCapture(ev.pointerId); } catch {}
                 if (timelineTooltip) timelineTooltip.classList.add('hidden');
+                saveHistory(getCurrentTime());
             }
         });
     }
@@ -943,6 +1637,11 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!shortcutsModal) return;
         const shouldShow = forceState !== null ? forceState : shortcutsModal.classList.contains('hidden');
         shortcutsModal.classList.toggle('hidden', !shouldShow);
+        if (shouldShow && closeShortcutsBtn) {
+            closeShortcutsBtn.focus();
+        } else if (!shouldShow && shortcutsBtn) {
+            shortcutsBtn.focus();
+        }
     };
 
     if (shortcutsBtn) shortcutsBtn.addEventListener('click', () => toggleShortcutsModal());
@@ -953,20 +1652,19 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
-    // Comprehensive Standard Video Player Keyboard Bindings
     window.addEventListener('keydown', (e) => {
+        if (getFullscreenElement()) scheduleFsIdle();
+
         const tag = (e.target && e.target.tagName) ? e.target.tagName.toUpperCase() : '';
         if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.target.isContentEditable) {
             if (e.key === 'Escape') e.target.blur();
             return;
         }
-        // Never hijack browser shortcuts with Ctrl, Alt, or Meta
         if (e.ctrlKey || e.altKey || e.metaKey) return;
 
         const key = e.key;
         const lower = key.toLowerCase();
 
-        // Allow key repeat ONLY for continuous actions (seeking & volume)
         const repeatableKeys = ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', ',', '.'];
         if (e.repeat && !repeatableKeys.includes(key)) return;
 
@@ -992,6 +1690,9 @@ document.addEventListener('DOMContentLoaded', () => {
 
         if (key === '/') {
             e.preventDefault();
+            if (getFullscreenElement() && document.exitFullscreen) {
+                document.exitFullscreen().catch(() => {});
+            }
             if (urlInput) {
                 urlInput.focus();
                 urlInput.select();
@@ -1000,6 +1701,9 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         if (key === ' ' || e.code === 'Space' || lower === 'k') {
+            if ((key === ' ' || e.code === 'Space') && (tag === 'BUTTON' || tag === 'A' || (e.target && e.target.getAttribute && e.target.getAttribute('tabindex') === '0'))) {
+                return;
+            }
             e.preventDefault();
             togglePlayPause(true);
         } else if (key === 'ArrowLeft') {
@@ -1068,7 +1772,6 @@ document.addEventListener('DOMContentLoaded', () => {
             const range = getSeekableRange();
             const span = range.end - range.start;
             if (span > 0) {
-                // If in newly opened Live stream and user presses 0-8, switch to DVR if available
                 if (isLiveMode && !isUsingDvrSource && liveDvrUrl && span < 120 && pct < 90) {
                     switchToLiveDvr(Math.round(((100 - pct) / 100) * 300));
                     return;
@@ -1080,20 +1783,35 @@ document.addEventListener('DOMContentLoaded', () => {
     }, true);
 
     clearCacheBtn.addEventListener('click', async () => {
-        if (confirm("¿Seguro que deseas borrar todo el historial de reproducción?")) {
-            try {
-                await fetch('/api/history', { method: 'DELETE' });
-                showToast("Historial borrado correctamente");
-                loadHistoryList();
-            } catch (e) {
-                console.error("Failed to clear history", e);
-                showError("No se pudo borrar el historial.");
-            }
+        const labelSpan = clearCacheBtn.querySelector('span');
+        if (!clearCacheBtn.classList.contains('confirming')) {
+            clearCacheBtn.classList.add('confirming');
+            if (labelSpan) labelSpan.textContent = '¿Confirmar?';
+            if (clearConfirmTimer) clearTimeout(clearConfirmTimer);
+            clearConfirmTimer = setTimeout(() => {
+                clearCacheBtn.classList.remove('confirming');
+                if (labelSpan) labelSpan.textContent = 'Limpiar';
+            }, 3500);
+            return;
+        }
+
+        if (clearConfirmTimer) clearTimeout(clearConfirmTimer);
+        clearCacheBtn.classList.remove('confirming');
+        if (labelSpan) labelSpan.textContent = 'Limpiar';
+
+        try {
+            await fetch('/api/history', { method: 'DELETE' });
+            cachedHistoryData = {};
+            showToast("Historial borrado correctamente");
+            renderHistoryItems();
+        } catch (e) {
+            console.error("Failed to clear history", e);
+            showError("No se pudo borrar el historial.");
         }
     });
 
-    // Direct Timestamp Jump (works in VOD and Live DVR)
-    goBtn.addEventListener('click', () => {
+    // Direct Timestamp Jump (works on click AND Enter key inside HH:MM:SS inputs)
+    const executeTimestampJump = () => {
         const range = getSeekableRange();
         const span = range.end - range.start;
         if (span <= 0 && !liveDvrUrl) return;
@@ -1111,14 +1829,17 @@ document.addEventListener('DOMContentLoaded', () => {
         if (isLiveMode) {
             if (!isUsingDvrSource && liveDvrUrl && targetTime < range.start) {
                 isUsingDvrSource = true;
-                attachHlsSource(liveDvrUrl, () => {
-                    video.currentTime = targetTime;
-                    video.play().catch(() => {});
+                attachHlsSource(liveDvrUrl, {
+                    onReady: () => {
+                        video.currentTime = targetTime;
+                        video.play().catch(() => {});
+                    }
                 });
                 hideError();
                 return;
             }
             seekTo(Math.min(range.end, range.start + targetTime));
+            showOsd(formatTime(targetTime));
             hideError();
             return;
         }
@@ -1131,6 +1852,19 @@ document.addEventListener('DOMContentLoaded', () => {
         seekTo(targetTime);
         showOsd(formatTime(targetTime));
         hideError();
+    };
+
+    goBtn.addEventListener('click', executeTimestampJump);
+    [tsH, tsM, tsS].forEach((inp) => {
+        if (inp) {
+            inp.addEventListener('keydown', (e) => {
+                if (e.key === 'Enter') {
+                    e.preventDefault();
+                    executeTimestampJump();
+                    inp.blur();
+                }
+            });
+        }
     });
 
     watchAgainBtn.addEventListener('click', () => {
@@ -1140,48 +1874,79 @@ document.addEventListener('DOMContentLoaded', () => {
         watchAgainBtn.classList.add('hidden');
     });
 
-    // Save Watch History
-    const saveHistory = async (timestamp) => {
-        if (isLiveMode || !currentVodId) return;
+    // =========================================================================
+    // UNIFIED HISTORY PERSISTENCE (Supports VODs, YouTube & Live DVR VODs!)
+    // =========================================================================
+    const canTrackCurrentMedia = () => {
+        if (isTransitioningMedia || !hasLoadedMedia || !currentVodId) return false;
+        // In Live mode, only save if this live broadcast has a real VOD ID (DVR source)
+        if (isLiveMode && !isUsingDvrSource) return false;
+        if (isLiveMode && Date.now() < liveSaveHoldUntil) return false;
+        return true;
+    };
 
+    const buildHistoryPayload = (timestamp, { clearCheckpoint = false } = {}) => {
         const payload = {
-            timestamp,
-            type: activePlatform,
+            timestamp: Math.max(0, timestamp),
+            type: activePlatform === 'youtube' ? 'youtube' : 'twitch',
             duration: getDuration() || undefined,
             channel: currentChannelName || undefined,
+            channel_login: currentChannelLogin || undefined,
+            avatar: currentAvatarUrl || undefined,
+            game: currentGameName || undefined,
+            is_live_vod: isLiveMode ? true : false,
         };
+        if (clearCheckpoint) payload.clear_checkpoint = true;
 
         if (activePlatform === 'youtube' && !currentVideoTitle && ytPlayer && ytPlayer.getVideoData) {
             const ytData = ytPlayer.getVideoData();
-            if (ytData && ytData.title) {
+            if (ytData && ytData.title && (!ytData.video_id || ytData.video_id === currentYoutubeVideoId)) {
                 currentVideoTitle = ytData.title;
             }
         }
+        if (currentVideoTitle) payload.title = currentVideoTitle;
+        return payload;
+    };
 
-        if (currentVideoTitle) {
-            payload.title = currentVideoTitle;
-        }
-
+    const saveHistory = async (timestamp, opts = {}) => {
+        if (!canTrackCurrentMedia()) return;
+        const vodIdSnapshot = currentVodId;
+        const payload = buildHistoryPayload(timestamp, opts);
         try {
-            await fetch(`/api/history/${encodeURIComponent(currentVodId)}`, {
+            const res = await fetch(`/api/history/${encodeURIComponent(vodIdSnapshot)}`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(payload)
+                body: JSON.stringify(payload),
             });
+            if (res.ok) {
+                const body = await res.json();
+                if (body.entry && vodIdSnapshot === currentVodId) {
+                    currentCheckpointTs = body.entry.checkpoint || null;
+                    cachedHistoryData[vodIdSnapshot] = body.entry;
+                    updateCheckpointUI();
+                }
+            }
         } catch (e) {
             console.warn("Failed to save watch history", e);
         }
     };
 
+    const sendHistoryBeacon = () => {
+        if (!canTrackCurrentMedia() || !getDuration()) return;
+        const payload = buildHistoryPayload(getCurrentTime());
+        const blob = new Blob([JSON.stringify(payload)], { type: 'application/json' });
+        navigator.sendBeacon(`/api/history/${encodeURIComponent(currentVodId)}`, blob);
+    };
+
     setInterval(() => {
-        if (!isLiveMode && currentVodId && !isPaused() && getDuration()) {
-            saveHistory(getCurrentTime());
+        if (canTrackCurrentMedia() && !isPaused() && getDuration() > 0) {
+            saveHistory(getCurrentTime()).then(() => updateActiveHistoryCardInPlace());
         }
     }, 15000);
 
     // YouTube time & timeline update loop
     setInterval(() => {
-        if (activePlatform === 'youtube' && ytPlayer && ytPlayer.getPlayerState) {
+        if (activePlatform === 'youtube' && !isTransitioningMedia && ytPlayer && ytPlayer.getPlayerState) {
             const state = ytPlayer.getPlayerState();
             syncPlayPauseIcons(state !== YT.PlayerState.PLAYING);
             if (!isLiveMode) {
@@ -1201,39 +1966,39 @@ document.addEventListener('DOMContentLoaded', () => {
     }, 250);
 
     video.addEventListener('pause', () => {
-        if (activePlatform === 'twitch' && !isLiveMode && currentVodId && video.duration) {
-            saveHistory(video.currentTime);
-            loadHistoryList();
+        if (activePlatform === 'twitch' && canTrackCurrentMedia() && getDuration() > 0) {
+            saveHistory(video.currentTime).then(() => loadHistoryList());
         }
     });
 
-    window.addEventListener('beforeunload', () => {
-        if (!isLiveMode && currentVodId && getDuration() && !isPaused()) {
-            const blob = new Blob(
-                [JSON.stringify({ timestamp: getCurrentTime(), title: currentVideoTitle, type: activePlatform, duration: getDuration() })],
-                { type: 'application/json' }
-            );
-            navigator.sendBeacon(`/api/history/${encodeURIComponent(currentVodId)}`, blob);
+    document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'hidden') {
+            sendHistoryBeacon();
         }
     });
+
+    window.addEventListener('beforeunload', sendHistoryBeacon);
 
     video.addEventListener('timeupdate', () => {
-        if (activePlatform !== 'twitch') return;
+        if (activePlatform !== 'twitch' || isTransitioningMedia) return;
         updateTimelineUI();
         if (isLiveMode) {
             updateLiveStatusUI();
         } else {
             currentTimeEl.textContent = formatTime(video.currentTime);
-            if (video.duration && video.currentTime >= video.duration - 1) {
-                watchAgainBtn.classList.remove('hidden');
-            } else {
-                watchAgainBtn.classList.add('hidden');
+            if (video.duration && isFinite(video.duration)) {
+                totalTimeEl.textContent = formatTime(video.duration);
+                if (video.currentTime >= video.duration - 1) {
+                    watchAgainBtn.classList.remove('hidden');
+                } else {
+                    watchAgainBtn.classList.add('hidden');
+                }
             }
         }
     });
 
     video.addEventListener('loadedmetadata', () => {
-        if (activePlatform !== 'twitch') return;
+        if (activePlatform !== 'twitch' || isTransitioningMedia) return;
         if (!isLiveMode) {
             totalTimeEl.textContent = formatTime(video.duration);
             if (video.dataset.startTs) {
@@ -1263,8 +2028,25 @@ document.addEventListener('DOMContentLoaded', () => {
         showToast('URL HLS copiada al portapapeles');
     });
 
-    const showError = (msg) => {
-        errorMsg.textContent = msg;
+    const showError = (msg, latestVod = null, channelName = null) => {
+        errorMsg.innerHTML = '';
+        const span = document.createElement('span');
+        span.textContent = msg;
+        errorMsg.appendChild(span);
+
+        if (latestVod && latestVod.id) {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'offline-vod-cta';
+            const vodTitle = latestVod.title ? `: ${latestVod.title.slice(0, 48)}${latestVod.title.length > 48 ? '…' : ''}` : '';
+            btn.textContent = `▶ Ver último VOD de ${channelName || 'este canal'}${vodTitle}`;
+            btn.addEventListener('click', () => {
+                hideError();
+                loadUrlInPlayer(`https://www.twitch.tv/videos/${latestVod.id}`);
+            });
+            errorMsg.appendChild(btn);
+        }
+
         errorMsg.classList.remove('hidden');
     };
 
@@ -1272,13 +2054,16 @@ document.addEventListener('DOMContentLoaded', () => {
         errorMsg.classList.add('hidden');
     };
 
-    const updateStreamMetadataBar = (type, idVal, title, meta = {}) => {
+    const updateStreamMetadataBar = (type, idVal, title, meta = {}, archiveId = null) => {
         if (!streamInfoBar) return;
         streamInfoBar.classList.remove('hidden');
 
         if (platformBadge) {
             platformBadge.classList.toggle('youtube', type === 'youtube');
-            platformBadge.textContent = type === 'live' ? 'Twitch Live' : (type === 'youtube' ? 'YouTube' : 'Twitch VOD');
+            platformBadge.classList.toggle('live', type === 'live');
+            platformBadge.textContent = type === 'live'
+                ? (archiveId ? 'Twitch Live DVR' : 'Twitch Live')
+                : (type === 'youtube' ? 'YouTube' : 'Twitch VOD');
         }
 
         if (streamTitleDisplay) {
@@ -1286,8 +2071,17 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         currentChannelName = meta.channel || (type === 'live' ? idVal : null);
+        currentChannelLogin = meta.login || (type === 'live' ? idVal.toLowerCase() : null);
+        currentAvatarUrl = meta.avatar || null;
+        currentGameName = meta.game || null;
+
         if (streamChannelDisplay) {
-            streamChannelDisplay.textContent = currentChannelName || '';
+            if (currentChannelName) {
+                streamChannelDisplay.textContent = currentChannelName;
+                streamChannelDisplay.classList.remove('hidden');
+            } else {
+                streamChannelDisplay.classList.add('hidden');
+            }
         }
 
         if (streamAvatar) {
@@ -1308,6 +2102,16 @@ document.addEventListener('DOMContentLoaded', () => {
             }
         }
 
+        if (streamVodIdBadge) {
+            const shownVodId = archiveId || (type === 'vod' ? idVal : null);
+            if (shownVodId && type === 'live') {
+                streamVodIdBadge.textContent = `VOD #${shownVodId}`;
+                streamVodIdBadge.classList.remove('hidden');
+            } else {
+                streamVodIdBadge.classList.add('hidden');
+            }
+        }
+
         if (streamViewersDisplay) {
             if (type === 'live' && typeof meta.viewers === 'number') {
                 streamViewersDisplay.textContent = `● ${meta.viewers.toLocaleString()} espectadores`;
@@ -1318,9 +2122,8 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     };
 
-    const setLiveMode = (isLive) => {
+    const setLiveMode = (isLive, preserveCurrentClock = false) => {
         isLiveMode = isLive;
-        // Keep skip buttons & timeline ALWAYS visible in both Live and VOD (YouTube Live behavior!)
         vodSkipBack.classList.remove('hidden');
         vodSkipFwd.classList.remove('hidden');
         vodTimestamp.classList.remove('hidden');
@@ -1330,34 +2133,55 @@ document.addEventListener('DOMContentLoaded', () => {
             if (timelineLiveBtn) timelineLiveBtn.classList.remove('hidden');
             if (hlsToggleBtn) hlsToggleBtn.classList.remove('hidden');
             watchAgainBtn.classList.add('hidden');
-            currentTimeEl.textContent = "00:00:00";
-            totalTimeEl.textContent = "EN VIVO";
+            if (!preserveCurrentClock) {
+                currentTimeEl.textContent = "00:00:00";
+                totalTimeEl.textContent = "EN VIVO";
+            }
         } else {
             liveIndicator.classList.add('hidden');
             if (timelineLiveBtn) timelineLiveBtn.classList.add('hidden');
             if (hlsToggleBtn) hlsToggleBtn.classList.add('hidden');
             hlsUrlContainer.classList.add('hidden');
             watchAgainBtn.classList.add('hidden');
-            currentTimeEl.textContent = "00:00:00";
-            totalTimeEl.textContent = "00:00:00";
+            if (!preserveCurrentClock) {
+                currentTimeEl.textContent = "00:00:00";
+                totalTimeEl.textContent = "00:00:00";
+            }
         }
     };
 
-    loadBtn.addEventListener('click', async () => {
-        const rawInput = urlInput.value.trim();
-        if (!rawInput) {
-            showError("Por favor, introduce una URL de Twitch o YouTube.");
+    // =========================================================================
+    // MAIN RESOLVE & PLAY FLOW (Race-Safe + Outgoing Progress Flush)
+    // =========================================================================
+    const resolveAndPlay = async (rawInput) => {
+        const trimmed = (rawInput || '').trim();
+        if (!trimmed) {
+            showError("Por favor, introduce un canal o URL de Twitch o YouTube.");
             return;
         }
 
-        const url = normalizeInputUrl(rawInput);
+        // Flush outgoing stream/VOD progress under its own ID BEFORE switching media
+        if (canTrackCurrentMedia() && getDuration() > 0 && getCurrentTime() > 2) {
+            await saveHistory(getCurrentTime());
+        }
+
+        const reqId = ++resolveRequestId;
+        const explicitResume = pendingHistorySeekTs;
+        pendingHistorySeekTs = null;
+
+        const url = normalizeInputUrl(trimmed);
         urlInput.value = url;
+        if (clearUrlBtn) clearUrlBtn.classList.remove('hidden');
 
         hideError();
-        loadBtn.disabled = true;
+        if (resumeLiveBanner) resumeLiveBanner.classList.add('hidden');
+        pendingResumeTs = null;
+        currentCheckpointTs = null;
+        liveSaveHoldUntil = 0;
+
         const loadSpan = loadBtn.querySelector('span');
+        loadBtn.disabled = true;
         if (loadSpan) loadSpan.textContent = "Cargando...";
-        else loadBtn.textContent = "Cargando...";
 
         try {
             const res = await fetch('/api/resolve', {
@@ -1367,39 +2191,71 @@ document.addEventListener('DOMContentLoaded', () => {
             });
 
             const data = await res.json();
+            if (reqId !== resolveRequestId) return;
 
             if (!res.ok) {
-                showError(data.error || "No se pudo resolver este stream o video.");
-                loadBtn.disabled = false;
-                if (loadSpan) loadSpan.textContent = "Cargar";
-                else loadBtn.textContent = "Cargar";
+                showError(
+                    data.error || "No se pudo resolver este stream o video.",
+                    data.latest_vod || null,
+                    data.channel || null
+                );
+                if (data.offline) loadChannelsList(false);
                 return;
             }
 
+            isTransitioningMedia = true;
             hasLoadedMedia = true;
+            currentResolvedUrl = url;
+            hideBufferingSpinner();
+            if (controlsPanel) controlsPanel.classList.remove('controls-idle');
             if (playerPlaceholder) playerPlaceholder.classList.add('hidden');
+            try {
+                history.replaceState(null, '', `#watch=${encodeURIComponent(url)}`);
+            } catch {}
 
             const type = data.type; // 'live', 'vod', or 'youtube'
-            currentVodId = data.id_val;
-            currentVideoTitle = data.title || null;
             const meta = data.meta || {};
+            const archiveId = data.archive_id || null;
+            // When watching a Live stream with an active VOD archive, track it under its real VOD ID!
+            currentVodId = (type === 'live') ? archiveId : data.id_val;
+            currentYoutubeVideoId = (type === 'youtube') ? data.id_val : null;
+            currentVideoTitle = data.title || null;
             let startTs = data.start_time || 0;
+            if (type === 'live' && explicitResume !== null && explicitResume !== undefined && explicitResume > 0) {
+                startTs = explicitResume;
+            }
 
-            updateStreamMetadataBar(type, data.id_val, currentVideoTitle, meta);
+            updateStreamMetadataBar(type, data.id_val, currentVideoTitle, meta, archiveId);
+            loadChannelsList(false);
 
-            // Fetch saved watch history if VOD/YouTube and no explicit ?t= param was given
-            if (type !== 'live' && !startTs) {
-                try {
-                    const histRes = await fetch(`/api/history/${encodeURIComponent(currentVodId)}`);
-                    if (histRes.ok) {
-                        const histData = await histRes.json();
-                        if (histData.timestamp) {
-                            startTs = histData.timestamp;
-                            showToast(`Reanudando desde ${formatTime(startTs)}`);
+            // Determine starting timestamp for VODs / YouTube
+            if (type !== 'live') {
+                if (explicitResume !== null && explicitResume !== undefined) {
+                    startTs = explicitResume;
+                    if (startTs > 0) showToast(`Reanudando desde ${formatTime(startTs)}`);
+                } else if (!startTs && currentVodId) {
+                    try {
+                        const histRes = await fetch(`/api/history/${encodeURIComponent(currentVodId)}`);
+                        if (reqId !== resolveRequestId) return;
+                        if (histRes.ok) {
+                            const histData = await histRes.json();
+                            currentCheckpointTs = histData.checkpoint || null;
+                            const savedTs = Number(histData.timestamp || 0);
+                            const savedDur = Math.max(Number(meta.duration || 0), Number(histData.duration || 0));
+                            if (savedTs > 0) {
+                                // Best practice: if previously ≥97% finished, restart from 00:00 cleanly
+                                if (savedDur > 120 && (savedTs / savedDur >= 0.97 || savedDur - savedTs <= 20)) {
+                                    startTs = 0;
+                                    showToast('Video visto anteriormente • Iniciando desde 00:00');
+                                } else {
+                                    startTs = savedTs;
+                                    showToast(`Reanudando desde ${formatTime(startTs)}`);
+                                }
+                            }
                         }
+                    } catch (e) {
+                        console.warn("Could not load history", e);
                     }
-                } catch (e) {
-                    console.warn("Could not load history", e);
                 }
             }
 
@@ -1408,8 +2264,9 @@ document.addEventListener('DOMContentLoaded', () => {
                 isUsingDvrSource = false;
                 liveStreamUrl = null;
                 liveDvrUrl = null;
+                if (qualitySelectWrap) qualitySelectWrap.classList.add('hidden');
                 if (streamQualityBadge) {
-                    streamQualityBadge.textContent = 'HD • Max';
+                    streamQualityBadge.textContent = 'HD • Máx';
                     streamQualityBadge.classList.remove('hidden');
                 }
 
@@ -1436,6 +2293,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 };
 
                 const initYt = () => {
+                    isTransitioningMedia = false;
                     if (ytPlayer && ytPlayer.loadVideoById) {
                         ytPlayer.loadVideoById({ videoId: data.id_val, startSeconds: startTs, suggestedQuality: 'highres' });
                         forceYtMaxQuality(ytPlayer);
@@ -1454,16 +2312,16 @@ document.addEventListener('DOMContentLoaded', () => {
                                         forceYtMaxQuality(e.target);
                                     }
                                     const videoData = e.target.getVideoData ? e.target.getVideoData() : null;
-                                    if (videoData && videoData.title && !currentVideoTitle) {
+                                    const matchesActiveYt = videoData && (!videoData.video_id || videoData.video_id === currentYoutubeVideoId);
+                                    if (matchesActiveYt && videoData.title && currentVideoTitle !== videoData.title) {
                                         currentVideoTitle = videoData.title;
                                         if (streamTitleDisplay) streamTitleDisplay.textContent = currentVideoTitle;
                                     }
-                                    if (videoData && videoData.isLive) {
-                                        showError("YouTube Live streams are not supported in Witch.");
+                                    if (matchesActiveYt && videoData.isLive) {
+                                        showError("Los directos de YouTube no están soportados en Witch.");
                                         e.target.stopVideo();
-                                    } else if (e.data === YT.PlayerState.PAUSED) {
-                                        saveHistory(getCurrentTime());
-                                        loadHistoryList();
+                                    } else if (e.data === YT.PlayerState.PAUSED && matchesActiveYt) {
+                                        saveHistory(getCurrentTime()).then(() => loadHistoryList());
                                     }
                                 },
                                 onError: () => {
@@ -1476,8 +2334,21 @@ document.addEventListener('DOMContentLoaded', () => {
 
                 if (ytPlayerReady) initYt();
                 else {
+                    let attempts = 0;
                     const check = setInterval(() => {
-                        if (ytPlayerReady) { clearInterval(check); initYt(); }
+                        attempts += 1;
+                        if (reqId !== resolveRequestId) {
+                            clearInterval(check);
+                            return;
+                        }
+                        if (ytPlayerReady) {
+                            clearInterval(check);
+                            initYt();
+                        } else if (attempts > 100) {
+                            clearInterval(check);
+                            isTransitioningMedia = false;
+                            showError("No se pudo inicializar el reproductor oficial de YouTube.");
+                        }
                     }, 100);
                 }
             } else {
@@ -1487,37 +2358,120 @@ document.addEventListener('DOMContentLoaded', () => {
                 if (ytPlayer && ytPlayer.pauseVideo) ytPlayer.pauseVideo();
                 video.classList.remove('hidden');
 
-                isUsingDvrSource = false;
                 liveStreamUrl = type === 'live' ? data.m3u8_url : null;
                 liveDvrUrl = type === 'live' ? (data.dvr_m3u8_url || null) : null;
 
-                setLiveMode(type === 'live');
-                const m3u8_url = data.m3u8_url;
+                // YOUTUBE-STYLE FULL LIVE DVR: Load the active EVENT VOD playlist as primary stream when available!
+                const usePrimaryDvr = type === 'live' && Boolean(liveDvrUrl && archiveId);
+                isUsingDvrSource = usePrimaryDvr;
+                const primaryM3u8 = usePrimaryDvr ? liveDvrUrl : data.m3u8_url;
 
-                if (type === 'live') {
-                    hlsUrlInput.value = data.raw_url || m3u8_url;
-                } else {
+                setLiveMode(type === 'live');
+
+                hlsUrlInput.value = data.raw_url || data.m3u8_url || '';
+                if (type !== 'live') {
                     video.dataset.startTs = startTs;
                 }
 
-                attachHlsSource(m3u8_url, () => {
-                    if (type !== 'live' && startTs > 0) {
-                        video.currentTime = startTs;
+                // Anti-spoiler Live DVR resume: start right where the user left off and offer choice buttons
+                const savedProg = data.saved_progress || null;
+                let initialHlsStartPos = startTs > 0 ? startTs : -1;
+                if (usePrimaryDvr && savedProg) {
+                    const existingCp = Number(savedProg.checkpoint || 0);
+                    if (existingCp >= 45) currentCheckpointTs = existingCp;
+
+                    if (!startTs) {
+                        const priorTs = Number(savedProg.timestamp || 0);
+                        const estLen = Number(meta.archive_length || 0);
+                        if (priorTs >= 30 && (estLen === 0 || (estLen - priorTs) > 45)) {
+                            pendingResumeTs = priorTs;
+                            initialHlsStartPos = priorTs;
+                            liveSaveHoldUntil = 0;
+                            if (resumeLiveBanner && resumeLiveText) {
+                                resumeLiveText.innerHTML = `Reanudado donde te quedaste: <strong>${formatTime(priorTs)}</strong>`;
+                                resumeLiveBanner.classList.remove('hidden');
+                            }
+                        }
                     }
-                    video.play().catch(() => {});
-                    if (type !== 'live') {
-                        saveHistory(startTs || 0);
-                        loadHistoryList();
-                    }
+                }
+
+                attachHlsSource(primaryM3u8, {
+                    autoLiveDetect: type === 'vod',
+                    startPosition: initialHlsStartPos,
+                    onReady: () => {
+                        isTransitioningMedia = false;
+                        if (type === 'live') {
+                            const applyInitialLivePos = () => {
+                                const range = getSeekableRange();
+                                if (startTs > 0) {
+                                    const desired = Math.min(range.end, range.start + startTs);
+                                    if (Math.abs(video.currentTime - desired) > 1.5) video.currentTime = desired;
+                                } else if (usePrimaryDvr && pendingResumeTs !== null) {
+                                    const desired = Math.min(range.end, Math.max(range.start, pendingResumeTs));
+                                    if (Math.abs(video.currentTime - desired) > 1.5) video.currentTime = desired;
+                                } else if (usePrimaryDvr) {
+                                    const syncPos = (hls && typeof hls.liveSyncPosition === 'number' && hls.liveSyncPosition > 0)
+                                        ? hls.liveSyncPosition
+                                        : Math.max(range.start, range.end - 12);
+                                    video.currentTime = syncPos;
+                                }
+                                video.play().catch(() => {});
+                                updateLiveStatusUI();
+                                updateTimelineUI();
+                                if (usePrimaryDvr) {
+                                    saveHistory(video.currentTime).then(() => loadHistoryList());
+                                }
+                            };
+                            if (video.readyState >= 1) applyInitialLivePos();
+                            else video.addEventListener('loadedmetadata', applyInitialLivePos, { once: true });
+                        } else {
+                            if (startTs > 0 && Math.abs(video.currentTime - startTs) > 1.5) {
+                                video.currentTime = startTs;
+                            }
+                            video.play().catch(() => {});
+                            saveHistory(startTs || 0).then(() => loadHistoryList());
+                        }
+                    },
+                    onFatalFallback: usePrimaryDvr && liveStreamUrl ? () => {
+                        // Fallback gracefully to standard live stream if channel's VODs are subscriber-restricted
+                        isUsingDvrSource = false;
+                        currentVodId = null;
+                        if (streamVodIdBadge) streamVodIdBadge.classList.add('hidden');
+                        if (resumeLiveBanner) resumeLiveBanner.classList.add('hidden');
+                        attachHlsSource(liveStreamUrl, {
+                            onReady: () => {
+                                isTransitioningMedia = false;
+                                video.play().catch(() => {});
+                                showToast('Directo cargado (este canal restringe su archivo VOD)');
+                            }
+                        });
+                    } : null
                 });
             }
         } catch (e) {
+            isTransitioningMedia = false;
             showError("No se pudo conectar con el servidor local de Witch.");
             console.error(e);
+        } finally {
+            if (reqId === resolveRequestId) {
+                loadBtn.disabled = false;
+                if (loadSpan) loadSpan.textContent = "Cargar";
+            }
         }
+    };
 
-        loadBtn.disabled = false;
-        if (loadSpan) loadSpan.textContent = "Cargar";
-        else loadBtn.textContent = "Cargar";
+    loadBtn.addEventListener('click', () => {
+        pendingHistorySeekTs = null;
+        resolveAndPlay(urlInput.value);
     });
+
+    // Restore stream/VOD from URL hash (#watch=...) across page reloads (F5) or shared bookmarks
+    if (window.location.hash && window.location.hash.startsWith('#watch=')) {
+        try {
+            const initialWatchUrl = decodeURIComponent(window.location.hash.slice('#watch='.length));
+            if (initialWatchUrl) {
+                loadUrlInPlayer(initialWatchUrl);
+            }
+        } catch {}
+    }
 });

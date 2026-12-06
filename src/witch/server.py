@@ -83,6 +83,16 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="Witch Server", lifespan=lifespan)
 
+
+@app.middleware("http")
+async def disable_static_html_js_css_cache(request, call_next):
+    response = await call_next(request)
+    path = request.url.path
+    if path in ("/", "/index.html") or path.endswith((".js", ".css", ".html")):
+        response.headers["Cache-Control"] = "no-cache"
+    return response
+
+
 # Include the API router
 app.include_router(router)
 
@@ -100,5 +110,5 @@ def run_server(port=8000):
 
     console.rule("[bold purple]Witch Server Starting[/bold purple]")
     console.log(f"[green]Starting server on http://localhost:{port}[/green]")
-    uvicorn.run(app, host="0.0.0.0", port=port, log_level="warning")
+    uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning")
 
